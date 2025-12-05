@@ -1,6 +1,9 @@
 *.bin
 models/
 data/
+wandb/
+*.jsonl
+vllm-demp.py
 
 nav
 tags

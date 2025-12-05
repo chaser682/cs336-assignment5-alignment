@@ -5,26 +5,43 @@ For a full description of the assignment, see the assignment handout at
 
 We include a supplemental (and completely optional) assignment on safety alignment, instruction tuning, and RLHF at [cs336_spring2025_assignment5_supplement_safety_rlhf.pdf](./cs336_spring2025_assignment5_supplement_safety_rlhf.pdf)
 
-If you see any issues with the assignment handout or code, please feel free to
-raise a GitHub issue or open a pull request with a fix.
 
-## Setup
-
-As in previous assignments, we use `uv` to manage dependencies.
-
-1. Install all packages except `flash-attn`, then all packages (`flash-attn` is weird)
-```
-uv sync --no-install-package flash-attn
-uv sync
+## Personal implementation
+src
+```sh
+tests/adapters.py
 ```
 
-2. Run unit tests:
+train (eg. sft, ei, dpo, grpo)
+```sh
+train/*.py
+```
 
-``` sh
+evaluation (eg. math-500, mmlu, gsm8k)
+```sh
+evaluation/*.py
+```
+
+test all modules
+```sh
 uv run pytest
 ```
 
-Initially, all tests should fail with `NotImplementedError`s.
-To connect your implementation to the tests, complete the
-functions in [./tests/adapters.py](./tests/adapters.py).
+test specified module
+```sh
+uv run pytest tests/test_xxx.py
+```
 
+test specified functions
+```sh
+uv run pytest -k test_xxx
+```
+
+**Note:**  
+An extra space on the last line of the prompt file in alpaca_sft.prompt caused the test_packed_sft_dataset test case to fail regardless.  
+**Solution: Remove the last space.**
+![Alt text](image.png)
+
+## cs336 assigment 1-5 study notes
+
+**All my study notes on CS336 are located in the cs336-notes directory.**

@@ -8,6 +8,10 @@ from torch import Tensor
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 
+import re
+import random
+import json
+import math
 
 def run_tokenize_prompt_and_output(
     prompt_strs: list[str],
@@ -31,7 +35,45 @@ def run_tokenize_prompt_and_output(
             "response_mask": torch.Tensor of shape (batch_size, max(prompt_and_output_lens) - 1):
                 a mask on the response tokens in `labels`.
     """
-    raise NotImplementedError
+
+    # 1. 对 prompt 和 output 分别进行 tokenization
+    tokenized_all = []
+    mask_all = []
+    prompt_and_output_lens = 0
+    for p, o in zip(prompt_strs, output_strs):
+        tokenized_prompt = tokenizer(p, padding=True, return_tensors="pt", add_special_tokens=False)
+        tokenized_output = tokenizer(o, padding=True, return_tensors="pt", add_special_tokens=False)
+        input_ids = torch.cat([tokenized_prompt["input_ids"], tokenized_output["input_ids"]], dim=1)
+        attention_mask = torch.cat([torch.zeros_like(tokenized_prompt["attention_mask"]), tokenized_output["attention_mask"]], dim=1)
+        tokenized_all.append(input_ids)
+        mask_all.append(attention_mask)
+        prompt_and_output_lens = max(prompt_and_output_lens, input_ids.shape[1])
+
+    # 2. 使用 padding token 填充到最大长度
+    input_ids_all = torch.zeros((len(prompt_strs), prompt_and_output_lens), dtype=torch.long)
+    attention_mask_all = torch.zeros((len(prompt_strs), prompt_and_output_lens), dtype=torch.long)
+    for i in range(len(prompt_strs)):
+        input_ids_all[i, : tokenized_all[i].shape[1]] = tokenized_all[i]
+        attention_mask_all[i, : mask_all[i].shape[1]] = mask_all[i]
+        # 填充 padding token
+        input_ids_all[i, tokenized_all[i].shape[1] :] = tokenizer.pad_token_id
+    # print(input_ids_all)
+    # print(attention_mask_all)
+
+    # 3. 构造input_ids 、 labels 和 response_mask
+    # input_ids 去掉末尾 token
+    input_ids = input_ids_all[:, :-1]
+    # labels 去掉第一个 token
+    labels = input_ids_all[:, 1:]
+    # response_mask 去掉第一个 token
+    response_mask = attention_mask_all[:, 1:]
+
+    # print(f"input_ids shape: {input_ids.shape}, labels shape: {labels.shape}, response_mask shape: {response_mask.shape}")
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "response_mask": response_mask,
+    }
 
 
 def run_compute_group_normalized_rewards(
@@ -77,12 +119,41 @@ def run_compute_group_normalized_rewards(
                 You may choose what you wish to log here
                 (some statistics of the rewards, etc.).
     """
-    raise NotImplementedError
+    # 计算每个 rollout response 的原始 reward
+    rewards = []
+    for response, ground_truth in zip(rollout_responses, repeated_ground_truths):
+        reward_dict = reward_fn(response, ground_truth)
+        rewards.append(reward_dict["reward"])
+    rewards_tensor = torch.tensor(rewards)  # (rollout_batch_size,)
 
+    # 计算每个 group 的均值和标准差
+    num_groups = rewards_tensor.shape[0] // group_size
+    normalized_rewards = torch.zeros_like(rewards_tensor)
+    for i in range(num_groups):
+        group_rewards = rewards_tensor[i * group_size : (i + 1) * group_size]
+        mean_reward = group_rewards.mean()
+        if normalize_by_std:
+            std_reward = group_rewards.std()
+            normalized_group_rewards = (group_rewards - mean_reward) / (std_reward + advantage_eps)
+        else:
+            normalized_group_rewards = group_rewards - mean_reward
+        normalized_rewards[i * group_size : (i + 1) * group_size] = normalized_group_rewards
+
+    # 构造 metadata
+    metadata = {
+        "mean_reward": rewards_tensor.mean().item(),
+        "std_reward": rewards_tensor.std().item(),
+        "max_reward": rewards_tensor.max().item(),
+        "min_reward": rewards_tensor.min().item(),
+    }
+
+    return normalized_rewards, rewards_tensor, metadata
 
 def run_compute_entropy(logits: torch.Tensor) -> torch.Tensor:
     """Get the entropy of the logits (i.e., entropy of the final dimension)."""
-    raise NotImplementedError
+    loss = - torch.sum(torch.nn.functional.softmax(logits, dim=-1) * torch.nn.functional.log_softmax(logits, dim=-1), dim=-1)
+
+    return loss
 
 
 def run_get_response_log_probs(
@@ -114,8 +185,16 @@ def run_get_response_log_probs(
                 we have not masked out the token indices corresponding to the prompt
                 or padding; that is done in the train loop.
     """
-    raise NotImplementedError
+    logits = model(input_ids=input_ids).logits # (batch_size, sequence_length, vocab_size)
+    log_probs = torch.nn.functional.log_softmax(logits, dim=-1) # (batch_size, sequence_length, vocab_size)
+    # 按 labels 提供的 token id，从每个位置的 vocab 分布中取对应的概率
+    log_probs = log_probs.gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1) # (batch_size, sequence_length)
+    output = {"log_probs": log_probs}
+    if return_token_entropy:
+        token_entropy = run_compute_entropy(logits)
+        output["token_entropy"] = token_entropy
 
+    return output
 
 def run_compute_naive_policy_gradient_loss(
     raw_rewards_or_advantages: torch.Tensor,
@@ -133,7 +212,9 @@ def run_compute_naive_policy_gradient_loss(
         torch.Tensor of shape (batch_size, sequence_length): 
             the policy gradient per-token loss.
     """
-    raise NotImplementedError
+    loss = - policy_log_probs * raw_rewards_or_advantages
+    
+    return loss
 
 
 def run_compute_grpo_clip_loss(
@@ -160,12 +241,17 @@ def run_compute_grpo_clip_loss(
             dict[str, torch.Tensor]: metadata for the GRPO-Clip loss 
                 (used to compute clip fraction).
     """
-    raise NotImplementedError
+    policy_probs = torch.exp(policy_log_probs)
+    old_probs = torch.exp(old_log_probs)
+    loss = - torch.min(policy_probs / (old_probs) * advantages,
+                       torch.clamp(policy_probs / (old_probs), 1.0 - cliprange, 1.0 + cliprange) * advantages)
+    
+    return loss, {}
 
 
 def run_compute_policy_gradient_loss(
     policy_log_probs: torch.Tensor,
-    loss_type: str,
+    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"],
     raw_rewards: torch.Tensor,
     advantages: torch.Tensor,
     old_log_probs: torch.Tensor,
@@ -174,8 +260,28 @@ def run_compute_policy_gradient_loss(
     """
     Wrapper that delegates to the appropriate policy gradient loss function above.
     """
-    raise NotImplementedError
-
+    if loss_type == "no_baseline":
+        loss = run_compute_naive_policy_gradient_loss(
+            raw_rewards_or_advantages=raw_rewards,
+            policy_log_probs=policy_log_probs,
+        )
+        metadata = {}
+    elif loss_type == "reinforce_with_baseline":
+        loss = run_compute_naive_policy_gradient_loss(
+            raw_rewards_or_advantages=advantages,
+            policy_log_probs=policy_log_probs,
+        )
+        metadata = {}
+    elif loss_type == "grpo_clip":
+        loss, metadata = run_compute_grpo_clip_loss(
+            advantages=advantages,
+            policy_log_probs=policy_log_probs,
+            old_log_probs=old_log_probs,
+            cliprange=cliprange,
+        )
+    else:
+        raise ValueError(f"Unknown loss_type: {loss_type}")
+    return loss, metadata
 
 def run_masked_mean(tensor: torch.Tensor, mask: torch.Tensor, dim: int | None = None) -> torch.Tensor:
     """Compute the mean of the tensor along a dimension,
@@ -193,7 +299,11 @@ def run_masked_mean(tensor: torch.Tensor, mask: torch.Tensor, dim: int | None = 
         torch.Tensor, the mean of the tensor along the specified
             dimension, considering only the elements with mask value 1.
     """
-    raise NotImplementedError
+    if dim is None:
+        masked_mean = (tensor * mask).sum() / (mask.sum())
+    else:
+        masked_mean = (tensor * mask).sum(dim=dim) / (mask.sum(dim=dim))
+    return masked_mean
 
 def run_sft_microbatch_train_step(
     policy_log_probs: torch.Tensor,
@@ -203,7 +313,22 @@ def run_sft_microbatch_train_step(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute the policy gradient loss and backprop its gradients for a microbatch.
     """
-    raise NotImplementedError
+    per_sample_loss = run_masked_normalize(
+        tensor=-policy_log_probs,
+        mask=response_mask,
+        dim=-1,
+        normalize_constant=normalize_constant,
+    ) # (batch_size,)
+
+    # 计算一个batch里面loss的平均，以聚合成标量以便 backward。
+    # 然后再除以 gradient_accumulation_steps（梯度累积时缩放）
+    loss = per_sample_loss.mean() / gradient_accumulation_steps # 标量
+
+    # 反向传播
+    loss.backward()
+
+    # 返回标量 loss，以及一些指标（可选）
+    return loss, {"microbatch_loss": per_sample_loss.detach().clone()}
 
     
 def run_grpo_microbatch_train_step(
@@ -242,8 +367,28 @@ def run_grpo_microbatch_train_step(
         tuple[torch.Tensor, dict[str, torch.Tensor]]: 
             the policy gradient loss and its metadata.
     """
-    raise NotImplementedError
-
+    # 计算每个 token 的 policy gradient loss
+    loss, meta = run_compute_policy_gradient_loss(
+        policy_log_probs=policy_log_probs,
+        loss_type=loss_type,
+        raw_rewards=raw_rewards,
+        advantages=advantages,
+        old_log_probs=old_log_probs,
+        cliprange=cliprange,
+    )  # (batch_size, sequence_length), dict
+    # 对 response 部分进行 mask 和归一化
+    loss = run_masked_normalize(
+        tensor=loss,
+        mask=response_mask,
+        dim=-1,
+        normalize_constant=response_mask.sum(dim=-1),
+    )  # (batch_size,)
+    # 计算一个batch里面loss的平均，以聚合成标量以便 backward。
+    loss = loss.mean() / gradient_accumulation_steps  # 标量
+    # 反向传播
+    loss.backward()
+    # 返回标量 loss，以及一些指标
+    return loss, {"microbatch_loss": loss.detach().clone(), **meta}
 
 def run_masked_normalize(
     tensor: torch.Tensor,
@@ -267,7 +412,19 @@ def run_masked_normalize(
         torch.Tensor, the normalized sum, where masked elements
             (mask=0) don't contribute to the sum.
     """
-    raise NotImplementedError
+    # 使用 mask 屏蔽 tensor
+    masked_tensor = tensor * mask
+
+    # 对于指定维度进行求和
+    if dim is None:
+        masked_sum = masked_tensor.sum()
+    else:
+        masked_sum = masked_tensor.sum(dim=dim)
+
+    # 进行归一化
+    output = masked_sum / normalize_constant
+
+    return output
 
 
 """
@@ -275,6 +432,84 @@ The below adapters are used in the optional
 RLHF / safety part of the Alignment assignment.
 """
 
+class PackedSFTDataset(Dataset):
+    """
+    Pack all instruction-tuning samples into fixed-length sequences.
+    """
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        dataset_path: str | os.PathLike,
+        seq_length: int,
+        shuffle: bool,
+    ):
+        super().__init__()
+
+        self.tokenizer = tokenizer
+        self.seq_length = seq_length
+
+        # ---- 1. Load dataset ----
+        texts = []
+        with open(dataset_path, "r", encoding="utf-8") as f:
+            for line in f:
+                obj = json.loads(line)
+                prompt = obj["prompt"]
+                response = obj["response"]
+
+                # Load alpaca sft prompt template
+                prompt_tamplate_path = "cs336_alignment/prompts/alpaca_sft.prompt"
+                with open(prompt_tamplate_path, "r", encoding="utf-8") as pf:
+                    prompt_template = pf.read()
+                full_text = prompt_template.replace("{instruction}", prompt).replace("{response}", response)
+
+                texts.append(full_text)
+
+        # ---- 2. Shuffle documents if required ----
+        if shuffle:
+            random.shuffle(texts)
+
+        # ---- 3. Tokenize and concatenate into a single long sequence ----
+        self.all_tokens: list[int] = []
+        eos_id = tokenizer.eos_token_id
+        bos_id = tokenizer.bos_token_id
+        for text in texts:
+            tokenized = tokenizer(
+                text,
+                return_tensors=None,
+                add_special_tokens=True,
+            )
+            self.all_tokens.extend(tokenized["input_ids"])
+            self.all_tokens.append(eos_id)  # Append EOS token between documents
+
+
+        # ---- 4. Compute number of sequences ----
+        # We need (seq_length + 1) tokens to form a pair of (input, label)
+        # where label is input shifted by 1.
+        total_len = len(self.all_tokens)
+        self.n_sequences = (total_len - 1) // seq_length 
+
+    def __len__(self):
+        return self.n_sequences
+
+    def __getitem__(self, i):
+        if i < 0 or i >= self.n_sequences:
+            raise IndexError
+
+        # Input starts at i * seq_length
+        start = i * self.seq_length
+        end = start + self.seq_length
+        
+        # input_ids: [t_0, t_1, ... t_{L-1}]
+        input_ids = torch.tensor(self.all_tokens[start:end], dtype=torch.long)
+
+        # labels: [t_1, t_2, ... t_L] (The next tokens)
+        # Note: We slice from start+1 to end+1
+        labels = torch.tensor(self.all_tokens[start + 1 : end + 1], dtype=torch.long)
+
+        return {
+            "input_ids": input_ids,
+            "labels": labels,
+        }
 
 def get_packed_sft_dataset(
     tokenizer: PreTrainedTokenizerBase,
@@ -303,7 +538,12 @@ def get_packed_sft_dataset(
         "input_ids" contains the token IDs for the language modeling inputs, and "labels" contains
         the token IDs for the language modeling labels.
     """
-    raise NotImplementedError
+    return PackedSFTDataset(
+        tokenizer=tokenizer,
+        dataset_path=dataset_path,
+        seq_length=seq_length,
+        shuffle=shuffle,
+    )
 
 
 def run_iterate_batches(
@@ -326,7 +566,23 @@ def run_iterate_batches(
     Returns:
         Iterable over batches, where each batch has size `batch_size`.
     """
-    raise NotImplementedError
+    n_num_batches = math.ceil(len(dataset) / batch_size)
+    dataloader = []
+    for i in range(n_num_batches):
+        batch = {
+            "input_ids": [],
+            "labels": [],
+        }
+        for j in range(batch_size):
+            example = dataset[min(i * batch_size + j, len(dataset) - 1)]
+            batch["input_ids"].append(example["input_ids"])
+            batch["labels"].append(example["labels"])
+        batch["input_ids"] = torch.stack(batch["input_ids"], dim=0)
+        batch["labels"] = torch.stack(batch["labels"], dim=0)
+        dataloader.append(batch)
+    if shuffle:
+        random.shuffle(dataloader)
+    return dataloader
 
 
 def run_parse_mmlu_response(
@@ -352,7 +608,33 @@ def run_parse_mmlu_response(
         str (one of "A", "B", "C", or "D") if the model output can be parsed into a prediction,
         else None.
     """
-    raise NotImplementedError
+    if not isinstance(model_output, str):
+        return None
+
+    text = model_output.strip().upper()
+
+    # 1. 直接查找单独出现的 A/B/C/D（最常见情况）
+    #    例如： "C" / "答案是 C" / "I choose D."
+    match = re.search(r"\b([ABCD])\b", text)
+    if match:
+        return match.group(1)
+
+    # 2. 查找 "OPTION A" / "ANSWER: B" / "(C)" 等格式
+    match = re.search(r"OPTION\s*([ABCD])", text)
+    if match:
+        return match.group(1)
+
+    match = re.search(r"ANSWER\s*[:：]?\s*\(?\s*([ABCD])\s*\)?", text)
+    if match:
+        return match.group(1)
+
+    # 3. 特殊括号格式 "(A)" "(B)"
+    match = re.search(r"\(([ABCD])\)", text)
+    if match:
+        return match.group(1)
+
+    # 如果多个候选都找不到，返回 None
+    return None
 
 
 def run_parse_gsm8k_response(
@@ -369,8 +651,65 @@ def run_parse_gsm8k_response(
         str with the predicted numeric answer if the model output can be parsed into a prediction,
         else None.
     """
-    raise NotImplementedError
+    if not isinstance(model_output, str):
+        return None
 
+    text = model_output.strip()
+
+    # 匹配整数或小数，允许千分位，例如: 1,234  -12  3.5
+    # 捕获规则：
+    #   -?          可选负号
+    #   \d[\d,]*    数字+可选逗号
+    #   (?:\.\d+)?  可选小数点部分
+    number_pattern = r"-?\d[\d,]*(?:\.\d+)?"
+
+    matches = re.findall(number_pattern, text)
+    if not matches:
+        return None
+
+    last = matches[-1]
+
+    # 去掉千分位逗号，如 "1,234" -> "1234"
+    last = last.replace(",", "")
+
+    return last
+
+def dpo_tokenize_prompt_and_output(
+    prompt_strs: str,
+    response_strs: str,
+    tokenizer: PreTrainedTokenizerBase,
+) -> dict[str, Tensor]:
+    
+    prompt_tamplate_path = "cs336_alignment/prompts/alpaca_sft.prompt"
+    with open(prompt_tamplate_path, "r", encoding="utf-8") as pf:
+        prompt_template = pf.read()
+    full_text = prompt_template.replace("{instruction}", prompt_strs).replace("{response}", response_strs)
+    
+    tokenized = tokenizer(
+        full_text,
+        return_tensors=None,
+        add_special_tokens=True,
+    )
+    all_tokens: list[int] = []
+    eos_id = tokenizer.eos_token_id
+
+    all_tokens.extend(tokenized["input_ids"])
+    all_tokens.append(eos_id)  # Append EOS token between documents
+
+    input_ids = torch.tensor(all_tokens[:-1], dtype=torch.long).unsqueeze(0)
+    labels = torch.tensor(all_tokens[1:], dtype=torch.long).unsqueeze(0)
+
+    response_start_idx = len(tokenizer(prompt_strs, return_tensors=None, add_special_tokens=True)["input_ids"])
+    response_mask = torch.zeros_like(labels)
+    start_mask_idx = max(0, response_start_idx - 1)
+    response_mask[0, start_mask_idx:] = 1
+
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "response_mask": response_mask,
+    }
+    
 
 def run_compute_per_instance_dpo_loss(
     lm: torch.nn.Module,
@@ -404,4 +743,54 @@ def run_compute_per_instance_dpo_loss(
     Returns:
         torch.Tensor with the DPO loss for this example.
     """
-    raise NotImplementedError
+    # 1. 计算 chosen response 的 log-probs
+    win_tokenized = dpo_tokenize_prompt_and_output(
+        prompt_strs=prompt,
+        response_strs=response_chosen,
+        tokenizer=tokenizer,
+    ) # dict with "input_ids", "labels", "response_mask"
+    # 1.1 计算 actor model 的 log-probs
+    win_act_log_probs = run_get_response_log_probs(
+        model=lm,
+        input_ids=win_tokenized["input_ids"],
+        labels=win_tokenized["labels"],
+        return_token_entropy=False,
+    )["log_probs"]  # (1, sequence_length)
+    # 1.2 计算 reference model 的 log-probs
+    win_ref_log_probs = run_get_response_log_probs(
+        model=lm_ref,
+        input_ids=win_tokenized["input_ids"],
+        labels=win_tokenized["labels"],
+        return_token_entropy=False,
+    )["log_probs"]  # (1, sequence_length)
+
+    # 2. 计算 rejected response 的 log-probs
+    lose_tokenized = dpo_tokenize_prompt_and_output(
+        prompt_strs=prompt,
+        response_strs=response_rejected,
+        tokenizer=tokenizer,
+    ) # dict with "input_ids", "labels", "response_mask"
+    # 2.1 计算 actor model 的 log-probs
+    lose_act_log_probs = run_get_response_log_probs(
+        model=lm,
+        input_ids=lose_tokenized["input_ids"],
+        labels=lose_tokenized["labels"],
+        return_token_entropy=False,
+    )["log_probs"]  # (1, sequence_length)
+    # 2.2 计算 reference model 的 log-probs
+    lose_ref_log_probs = run_get_response_log_probs(
+        model=lm_ref,
+        input_ids=lose_tokenized["input_ids"],
+        labels=lose_tokenized["labels"],
+        return_token_entropy=False,
+    )["log_probs"]  # (1, sequence_length)
+
+    # 计算dpo loss
+    dpo_loss = - torch.nn.functional.logsigmoid(
+        beta * (
+            (win_act_log_probs - win_ref_log_probs).sum(dim=-1) -
+            (lose_act_log_probs - lose_ref_log_probs).sum(dim=-1)
+        )
+    )  # (1,)
+
+    return dpo_loss.squeeze(0)
